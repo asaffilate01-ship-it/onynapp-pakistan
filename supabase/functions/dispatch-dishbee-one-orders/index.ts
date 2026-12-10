@@ -5,6 +5,7 @@ import {
   providerOrderId,
   responseExcerpt,
   signatureMessage,
+  validHandoffUrl,
 } from "../_shared/dishbee-handoff.ts";
 
 function json(status: number, body: Record<string, unknown>) {
@@ -42,29 +43,36 @@ Deno.serve(async (request) => {
 
   const supabaseUrl = Deno.env.get("SUPABASE_URL");
   const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
-  const handoffUrl = Deno.env.get("DISHBEE_ONE_HANDOFF_URL");
+  const handoffUrl = validHandoffUrl(Deno.env.get("DISHBEE_ONE_HANDOFF_URL"));
   const connectorToken = Deno.env.get("DISHBEE_ONE_CONNECTOR_TOKEN");
   const signingSecret = Deno.env.get("DISHBEE_ONE_HANDOFF_SECRET");
-  if (!supabaseUrl || !serviceKey || !handoffUrl || !connectorToken || !signingSecret) {
+  if (!supabaseUrl || !serviceKey || !handoffUrl || !connectorToken || !signingSecret || connectorToken.trim().length < 32 || signingSecret.trim().length < 32 || connectorToken.trim() === signingSecret.trim()) {
     return json(503, { error: "Dishbee One handoff worker is not configured" });
   }
 
   const supabase = createClient(supabaseUrl, serviceKey, { auth: { persistSession: false } });
   const { data: jobs, error } = await supabase.rpc("service_claim_dishbee_one_handoffs", {
-    p_limit: 20,
+    p_limit: 5,
   });
   if (error) return json(503, { error: "Handoff outbox claim failed" });
 
   let acknowledged = 0;
   let failed = 0;
+  let completionUnconfirmed = 0;
   for (const job of jobs ?? []) {
-    const body = JSON.stringify(job.payload);
-    const timestamp = Math.floor(Date.now() / 1000).toString();
-    const digest = await sha256(body);
-    const signature = await hmac(signingSecret, signatureMessage(timestamp, body));
+    let accepted = false;
+    let httpStatus: number | null = null;
+    let providerId: string | null = null;
+    let excerpt: Record<string, unknown> = {};
+    let failureCode = "handoff_request_failed";
     try {
+      const body = JSON.stringify(job.payload);
+      const timestamp = Math.floor(Date.now() / 1000).toString();
+      const digest = await sha256(body);
+      const signature = await hmac(signingSecret, signatureMessage(timestamp, body));
       const response = await fetch(handoffUrl, {
         method: "POST",
+        redirect: "error",
         signal: AbortSignal.timeout(12_000),
         headers: {
           authorization: `Bearer ${connectorToken}`,
@@ -78,36 +86,58 @@ Deno.serve(async (request) => {
         },
         body,
       });
-      const raw = await response.text();
-      let parsed: unknown = {};
+      httpStatus = response.status;
+      const reader = response.body?.getReader();
+      if (!reader) throw new Error("missing_response");
+      let length = 0;
+      const chunks: Uint8Array[] = [];
       try {
-        parsed = raw ? JSON.parse(raw) : {};
-      } catch {
-        parsed = { error: raw.slice(0, 300) };
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          length += value.byteLength;
+          if (length > 32_768) throw new Error("oversized_response");
+          chunks.push(value);
+        }
+      } catch (error) {
+        void reader.cancel().catch(() => {});
+        throw error;
+      } finally {
+        reader.releaseLock();
       }
-      const accepted = isPositiveAcknowledgement(response.status, parsed);
-      await supabase.rpc("service_complete_dishbee_one_handoff", {
+      const bytes = new Uint8Array(length);
+      let offset = 0;
+      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+      const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+      accepted = isPositiveAcknowledgement(httpStatus, parsed);
+      providerId = accepted ? providerOrderId(parsed) : null;
+      excerpt = accepted ? responseExcerpt(parsed) : {};
+      failureCode = `handoff_http_${httpStatus}_unacknowledged`;
+    } catch {
+      // Never persist raw provider errors, URLs, response text or credentials.
+      accepted = false;
+      providerId = null;
+      excerpt = {};
+    }
+
+    // The completion RPC returns void. A thrown exception or RPC error is an
+    // uncertain local outcome, not proof of success. Never complete twice.
+    try {
+      const { error: completionError } = await supabase.rpc("service_complete_dishbee_one_handoff", {
         p_id: job.id,
         p_acknowledged: accepted,
-        p_http_status: response.status,
-        p_provider_order_id: providerOrderId(parsed),
-        p_response: responseExcerpt(parsed),
-        p_error: accepted ? null : `Dishbee One HTTP ${response.status}`,
+        p_http_status: httpStatus,
+        p_provider_order_id: providerId,
+        p_response: excerpt,
+        p_error: accepted ? null : failureCode,
       });
+      if (completionError) { completionUnconfirmed += 1; continue; }
       if (accepted) acknowledged += 1;
       else failed += 1;
-    } catch (handoffError) {
-      await supabase.rpc("service_complete_dishbee_one_handoff", {
-        p_id: job.id,
-        p_acknowledged: false,
-        p_http_status: null,
-        p_provider_order_id: null,
-        p_response: {},
-        p_error: handoffError instanceof Error ? handoffError.message : "Handoff request failed",
-      });
-      failed += 1;
+    } catch {
+      completionUnconfirmed += 1;
     }
   }
 
-  return json(200, { claimed: jobs?.length ?? 0, acknowledged, failed });
+  return json(completionUnconfirmed ? 503 : 200, { claimed: jobs?.length ?? 0, acknowledged, failed, completionUnconfirmed });
 });
