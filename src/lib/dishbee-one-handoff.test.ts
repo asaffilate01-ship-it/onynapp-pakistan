@@ -82,7 +82,9 @@ describe("Dishbee One handoff protocol", () => {
     expect(isPositiveAcknowledgement(201, { ok: true, orderId: "EPOS-42" })).toBe(true);
     expect(isPositiveAcknowledgement(409, { duplicate: true })).toBe(false);
     expect(isPositiveAcknowledgement(200, { ok: false, orderId: "EPOS-42" })).toBe(false);
-    expect(isPositiveAcknowledgement(200, { orderId: "EPOS-42", providerOrderId: "different" })).toBe(false);
+    expect(
+      isPositiveAcknowledgement(200, { orderId: "EPOS-42", providerOrderId: "different" }),
+    ).toBe(false);
     expect(isPositiveAcknowledgement(409, { error: "Conflict" })).toBe(false);
     expect(isPositiveAcknowledgement(409, { duplicate: true, orderId: "EPOS-42" })).toBe(true);
     expect(providerOrderId({ result: { provider_order_id: "EPOS-42" } })).toBe("EPOS-42");
@@ -96,7 +98,9 @@ describe("Dishbee One handoff protocol", () => {
   });
 
   it("rejects unapproved handoff URL shapes and never follows redirects", () => {
-    expect(validHandoffUrl("https://one.example/api/connectors/marketplace")?.hostname).toBe("one.example");
+    expect(validHandoffUrl("https://one.example/api/connectors/marketplace")?.hostname).toBe(
+      "one.example",
+    );
     for (const url of [
       "http://one.example/api/connectors/marketplace",
       "https://user:secret@one.example/api/connectors/marketplace",
