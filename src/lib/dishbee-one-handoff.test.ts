@@ -6,6 +6,7 @@ import {
   responseExcerpt,
   retryDelaySeconds,
   signatureMessage,
+  validHandoffUrl,
 } from "../../supabase/functions/_shared/dishbee-handoff";
 import { verifyDishbeePlusHandoff } from "../../integrations/dishbee-one-receiver/src/server/dishbee-plus-handoff-auth";
 
@@ -77,7 +78,13 @@ describe("Dishbee One handoff protocol", () => {
   });
 
   it("only treats a conflict as success when the receiver confirms the duplicate", () => {
-    expect(isPositiveAcknowledgement(201, {})).toBe(true);
+    expect(isPositiveAcknowledgement(201, {})).toBe(false);
+    expect(isPositiveAcknowledgement(201, { ok: true, orderId: "EPOS-42" })).toBe(true);
+    expect(isPositiveAcknowledgement(409, { duplicate: true })).toBe(false);
+    expect(isPositiveAcknowledgement(200, { ok: false, orderId: "EPOS-42" })).toBe(false);
+    expect(
+      isPositiveAcknowledgement(200, { orderId: "EPOS-42", providerOrderId: "different" }),
+    ).toBe(false);
     expect(isPositiveAcknowledgement(409, { error: "Conflict" })).toBe(false);
     expect(isPositiveAcknowledgement(409, { duplicate: true, orderId: "EPOS-42" })).toBe(true);
     expect(providerOrderId({ result: { provider_order_id: "EPOS-42" } })).toBe("EPOS-42");
@@ -88,6 +95,24 @@ describe("Dishbee One handoff protocol", () => {
       ok: true,
       orderId: "1",
     });
+  });
+
+  it("rejects unapproved handoff URL shapes and never follows redirects", () => {
+    expect(validHandoffUrl("https://one.example/api/connectors/marketplace")?.hostname).toBe(
+      "one.example",
+    );
+    for (const url of [
+      "http://one.example/api/connectors/marketplace",
+      "https://user:secret@one.example/api/connectors/marketplace",
+      "https://one.example/api/connectors/marketplace?key=secret",
+      "https://one.example/other",
+    ]) {
+      expect(validHandoffUrl(url)).toBeNull();
+    }
+    expect(worker).toContain('redirect: "error"');
+    expect(worker).toContain("completionUnconfirmed");
+    expect(worker).toContain("if (completionError)");
+    expect(worker).toContain("32_768");
   });
 
   it("enforces an idempotent, private, leased outbox", () => {
